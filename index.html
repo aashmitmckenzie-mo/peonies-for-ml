@@ -7,9 +7,28 @@
 <style>
   html,body{margin:0;height:100%;background:#000;overflow:hidden}
   canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  /* Dedication banner: floats over the sculpture without catching the mouse, so rotation still works */
+  .banner{
+    position:fixed;top:0;left:0;right:0;z-index:1;margin:0;pointer-events:none;
+    padding:clamp(14px,3vh,30px) 16px clamp(26px,5vh,52px);
+    display:flex;align-items:center;justify-content:center;gap:clamp(10px,2vw,22px);
+    font-family:"Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;font-style:italic;font-weight:400;
+    font-size:clamp(28px,5.4vh,58px);letter-spacing:.06em;line-height:1.1;color:#f7cddb;
+    text-shadow:0 0 18px rgba(240,130,175,.45),0 0 2px rgba(255,225,236,.7);
+    background:linear-gradient(to bottom,rgba(0,0,0,.72),rgba(0,0,0,0));
+    animation:bannerIn 2.4s ease-out both;
+  }
+  .banner::before,.banner::after{
+    content:"";flex:0 1 clamp(28px,8vw,110px);height:1px;
+    background:linear-gradient(to right,rgba(247,205,219,0),rgba(247,205,219,.75));
+  }
+  .banner::after{background:linear-gradient(to left,rgba(247,205,219,0),rgba(247,205,219,.75))}
+  @keyframes bannerIn{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:none}}
+  @media (prefers-reduced-motion:reduce){.banner{animation:none}}
 </style>
 </head>
 <body>
+<h1 class="banner">For Avneet</h1>
 <canvas id="gl"></canvas>
 <script>
 
@@ -282,7 +301,9 @@ function addPeonyPetal(fr, o, n) {
     const wrap = clamp((dot(n3, LIGHT) + 0.45) / 1.45);
     const sheen = 0.12 * (1 - Math.abs(n3[2]));
     const rl = Math.hypot(P0[0], P0[1]) / FL, zl = P0[2] / FL;
-    const occ = (0.5 + 0.5 * smooth(0, 0.4, u)) * (1 - 0.3 * (1 - smooth(0.1, 0.6, rl)) * (1 - smooth(0.15, 0.55, zl))) * o.ao;
+    // baseAO: how dark a petal's base gets where it tucks under its neighbours (1 = no darkening)
+    const bAO = o.baseAO ?? 0.5;
+    const occ = (bAO + (1 - bAO) * smooth(0, 0.4, u)) * (1 - 0.3 * (1 - smooth(0.1, 0.6, rl)) * (1 - smooth(0.15, 0.55, zl))) * o.ao;
     let sh = (0.3 + 0.8 * wrap + sheen) * occ * (0.98 + 0.04 * rand());       // sunlit tips, deep folds
     // thin rims catch the light. The brightening fades in across a narrow band (not just on the outline
     // particles), so the rim reads as one clean line instead of a checker of light and dark squares.
@@ -320,23 +341,27 @@ function addPeony(center, axis, L, pal, open = 1) {
     ].forEach((g, gi) => {
       const off = rnd(0, TAU);
       for (let j = 0; j < g.n; j++) {
-        const len = L * g.len * rnd(0.93, 1.07);
+        const len = L * g.len * rnd(0.93, 1.07), outer = gi === 0;
+        // the outer ring relaxes: tips flare back and its rim ruffles, so the cup reads as a soft,
+        // loosening peony rather than a tidy rose-like bud; inner rings stay wrapped
         petal({
-          L: len, W: len * g.W * rnd(0.92, 1.08), az: off + (j + rnd(-.2, .2)) * TAU / g.n, r0: g.r0 * L, z0: 0.02 * L * gi,
-          phi0: g.phi0 + 0.25 * open + rnd(-.06, .06), a1: g.a1 + 0.6 * open + rnd(-.1, .1), a2: rnd(-0.2, 0.05),
-          cup: g.cup * rnd(0.9, 1.1), roll: 0.03, ruf: rnd(0.04, 0.08), rf: rnd(8, 12), tipw: rnd(0.04, 0.07), tf: rnd(6, 10),
-          fold: 0.03, nfold: rnd(4, 6), crk: 0, notch: rnd(0.03, 0.06), tw: rnd(-.15, .15), bend: rnd(-.04, .04), ao: g.ao, deep: 0.05 * gi,
-          claw: 0.32, um: 0.5,                                        // broad base and shoulders: a smooth, round ball
-        }, PEONY_DENS * 1.2);
+          L: len, W: len * g.W * rnd(0.92, 1.08), az: off + (j + rnd(-.25, .25)) * TAU / g.n, r0: g.r0 * L, z0: 0.02 * L * gi,
+          phi0: g.phi0 + 0.25 * open + rnd(-.08, .08), a1: g.a1 + 0.6 * open + rnd(-.12, .12),
+          a2: outer ? rnd(0.15, 0.45) : rnd(-0.15, 0.1),
+          cup: g.cup * rnd(0.9, 1.1), roll: outer ? 0.1 : 0.04, ruf: outer ? rnd(0.14, 0.22) : rnd(0.08, 0.14), rf: rnd(8, 14),
+          tipw: outer ? rnd(0.12, 0.18) : rnd(0.07, 0.12), tf: rnd(6, 11), fold: 0.04, nfold: rnd(4, 6), crk: 0.01, frl: 0.04,
+          notch: rnd(0.06, 0.11), tw: rnd(-.25, .25), bend: rnd(-.06, .06), ao: g.ao, deep: 0.05 * gi,
+          claw: 0.32, um: 0.5,                                        // broad base and shoulders: a round ball
+        }, PEONY_DENS * 1.25);
       }
     });
-    for (let k = 0; k < 18; k++) {
-      const len = L * rnd(0.16, 0.24);
+    for (let k = 0; k < 30; k++) {                                   // frilled petals crowding the opening
+      const len = L * rnd(0.16, 0.26);
       petal({
-        L: len, W: len * rnd(0.5, 0.65), az: rnd(0, TAU), r0: 0.08 * L * Math.sqrt(rand()), z0: L * rnd(0.3, 0.42),
-        phi0: rnd(0.1, 0.7), a1: rnd(-0.9, -0.2), a2: rnd(-0.3, 0.2), cup: rnd(0.6, 0.9), roll: 0, ruf: rnd(0.15, 0.25), rf: rnd(10, 16),
-        tipw: rnd(0.06, 0.12), tf: rnd(7, 11), fold: 0.04, nfold: rnd(4, 7), crk: 0.03, notch: rnd(0.06, 0.12),
-        tw: rnd(-.6, .6), bend: rnd(-.1, .1), ao: 0.85, deep: 0.3, fleck: true,
+        L: len, W: len * rnd(0.5, 0.65), az: rnd(0, TAU), r0: 0.1 * L * Math.sqrt(rand()), z0: L * rnd(0.3, 0.45),
+        phi0: rnd(0.1, 0.8), a1: rnd(-0.9, -0.2), a2: rnd(-0.3, 0.2), cup: rnd(0.6, 0.9), roll: 0, ruf: rnd(0.2, 0.32), rf: rnd(10, 16),
+        tipw: rnd(0.08, 0.15), tf: rnd(7, 11), fold: 0.04, nfold: rnd(4, 7), crk: 0.03, frl: 0.035, notch: rnd(0.08, 0.14),
+        tw: rnd(-.7, .7), bend: rnd(-.1, .1), ao: 0.86, deep: 0.32, fleck: true, thinBase: true,
       });
     }
     return;
@@ -389,10 +414,12 @@ function addPeony(center, axis, L, pal, open = 1) {
 // Peony bud: a firm round ball cupped in broad green sepals with reddish margins (as in the reference
 // photo), a pair of narrow leafy bracts, and - when `show` > 0 - pink petals blushing through at the top,
 // with faint seams where the wrapped petals overlap.
-const SEPAL_PAL = { deep: [0.30, 0.46, 0.18], base: [0.34, 0.50, 0.20], body: [0.50, 0.68, 0.30], edge: [0.74, 0.32, 0.32], back: [0.38, 0.52, 0.22], shadow: [0.85, 1.0, 0.80] };
+// Sepals: a clearly darker, glossier green than the bud, with red-pink margins, so they read as separate
+// structures wrapped around it rather than a colour gradient on a ball.
+const SEPAL_PAL = { deep: [0.20, 0.36, 0.13], base: [0.24, 0.42, 0.15], body: [0.36, 0.56, 0.22], edge: [0.78, 0.30, 0.34], back: [0.28, 0.44, 0.17], shadow: [0.80, 1.0, 0.76] };
 function addPeonyBud(center, axis, R, pal, show = 0) {
-  // the green itself is flushed with pink as the bud colours up, as in the reference
-  const fr = frame(center, axis), base = rnd(0, TAU), green = mix3([0.56, 0.72, 0.36], [0.86, 0.62, 0.60], 0.35 * show);
+  // under the sepals the bud is pale cream-green, colouring up to pink as it ripens (as in the reference)
+  const fr = frame(center, axis), base = rnd(0, TAU), green = mix3([0.78, 0.82, 0.58], [0.92, 0.74, 0.70], 0.6 * show);
   const n = Math.round(PEONY_DENS * 4 * Math.PI * R * R * 1.2);
   for (let i = 0; i < n; i++) {                                      // the bud itself
     const z = rnd(-1, 1), th = rnd(0, TAU), s = Math.sqrt(1 - z * z), x = s * Math.cos(th), y = s * Math.sin(th);
@@ -407,14 +434,27 @@ function addPeonyBud(center, axis, R, pal, show = 0) {
     if (i % 45 === 0) surfSamples.push(W);
   }
   const ns = 5;
-  for (let i = 0; i < ns; i++) {                                     // sepals hugging the lower ball
-    const len = R * rnd(1.3, 1.6) * (1 - 0.45 * show);              // sepals part as the petals swell
+  for (let i = 0; i < ns; i++) {                                     // sepals cupping the lower ball, tips lifting away
+    const len = R * rnd(1.45, 1.75) * (1 - 0.2 * show);
     addPeonyPetal(fr, {
-      L: len, W: len * 0.45, az: base + 0.6 + i * TAU / ns + rnd(-.2, .2), r0: 0.2 * R, z0: 0.02 * R,
-      phi0: 1.35, a1: -len / (R * 1.08) * rnd(0.9, 1.05), a2: 0, cup: 0.7, roll: 0.04, ruf: 0.03, rf: 8, tipw: 0.04, tf: 6,
+      L: len, W: len * 0.5, az: base + 0.6 + i * TAU / ns + rnd(-.2, .2), r0: 0.2 * R, z0: 0.02 * R,
+      phi0: 1.35, a1: -len / (R * 1.14) * rnd(0.9, 1.0), a2: rnd(0.2, 0.45), cup: 0.75, roll: 0.06, ruf: 0.04, rf: 8, tipw: 0.05, tf: 6,
       fold: 0.01, nfold: 5, crk: 0, notch: 0.04, tw: rnd(-.2, .2), bend: 0, ao: 1, deep: 0, lobe: 0.03,
       s1: rnd(0, TAU), s2: rnd(0, TAU), s3: rnd(0, TAU), pal: SEPAL_PAL, FL: 2 * R, um: 0.45, claw: 0.3, fleck: false,
-    }, Math.round(PEONY_DENS * 1.3 * len * len * 0.65));
+    }, Math.round(PEONY_DENS * 1.4 * len * len * 0.7));
+  }
+  // a ripening bud shows its outer petals: broad, smooth, wrapped from the middle up over the top, their
+  // curved edges overlapping, as the petals start to loosen
+  const np = show > 0.4 ? 4 : 0;
+  for (let i = 0; i < np; i++) {
+    const len = R * rnd(1.25, 1.45);
+    addPeonyPetal(fr, {
+      L: len, W: len * 0.55, az: base + 0.2 + i * TAU / np + rnd(-.15, .15), r0: R * 1.02, z0: R * rnd(0.85, 1.0),
+      phi0: rnd(-0.05, 0.1), a1: -len / (R * 1.05), a2: rnd(0, 0.15), cup: 0.75, roll: 0.03, ruf: 0.05, rf: 9, tipw: 0.06, tf: 7,
+      fold: 0.02, nfold: 5, crk: 0, notch: 0.05, tw: rnd(-.15, .15), bend: 0, ao: 0.95, deep: 0, lobe: 0.04,
+      s1: rnd(0, TAU), s2: rnd(0, TAU), s3: rnd(0, TAU), pal, FL: 2 * R, um: 0.5, claw: 0.35, fleck: false,
+      baseAO: 0.92,                                                   // these petal bases sit in plain view, not tucked under others
+    }, Math.round(PEONY_DENS * 1.4 * len * len * 0.75));
   }
   for (let i = 0; i < 2; i++)                                        // narrow leafy bracts
     addPetal(fr, { L: R * rnd(1.8, 2.4), W: R * 0.22, az: base + i * Math.PI + rnd(-.4, .4), phi0: rnd(1.3, 1.6), a1: rnd(0.2, 0.5), a2: rnd(0, 0.3),
@@ -477,7 +517,7 @@ function buildConnections() {
   const bins = new Map(), bh = 0.022;
   surfSamples.forEach((p, i) => { const k = Math.floor(p[1] / bh); if (!bins.has(k)) bins.set(k, []); bins.get(k).push(i); });
   let made = 0, guard = 0;
-  while (made < 6000 && guard++ < 200000) {
+  while (made < 2400 && guard++ < 200000) {       // a light veil: dense lines bunch into grey smears behind the flowers
     const a = surfSamples[rand() * surfSamples.length | 0];
     const row = bins.get(Math.floor(a[1] / bh) + (rand() * 3 | 0) - 1); if (!row) continue;
     const b = surfSamples[row[rand() * row.length | 0]], dx = Math.abs(a[0] - b[0]);
@@ -513,7 +553,7 @@ void main(){
   p += tip * hv;
   vec3 q = uR * p;
   float w = 6.0 - q.z;
-  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.22)*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.0)*uF, (-q.z*0.15 - uBias)*w, w);   // sits a little lower, clear of the banner
   gl_PointSize = uPs * 6.0 / w;
   vC = vec4(aCol, uAlpha * (1.0 - 0.45*tip));
 }`;
@@ -597,7 +637,7 @@ function frameLoop(now) {
 
   gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
   gl.uniform3f(U.uC, 0, 0, 0); gl.uniform1f(U.uG, 1);
-  if (connB) { gl.uniform1f(U.uAlpha, 0.2); bind(connB); gl.drawArrays(gl.LINES, 0, connB.n); }
+  if (connB) { gl.uniform1f(U.uAlpha, 0.11); bind(connB); gl.drawArrays(gl.LINES, 0, connB.n); }
   gl.uniform1f(U.uAlpha, 0.7); gl.uniform1f(U.uBias, 0.004);
   for (const ch of chunks) if (ch.hair) { setGrow(ch, now); bind(ch.hair); gl.drawArrays(gl.LINES, 0, ch.hair.n); }
   requestAnimationFrame(frameLoop);
