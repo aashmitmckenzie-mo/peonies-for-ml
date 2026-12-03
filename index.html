@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Peony Point-Lines</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+let _s = 20261110;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const LIGHT = norm([-0.35, 0.55, 0.78]);
+
+// Growable Float32 vertex buffers (11 floats per vertex: position, colour, hair vector, seed, tip flag).
+// Dense peony petals need far more particles than plain JS arrays handle comfortably.
+const makeBuf = () => ({ a: new Float32Array(1 << 20), n: 0 });
+const PTS = makeBuf(), HAIR = makeBuf(), CONN = makeBuf();
+const surfSamples = [];
+function put(b, p, c, v, seed, flag) {
+  if (b.n + 11 > b.a.length) { const na = new Float32Array(b.a.length * 2); na.set(b.a); b.a = na; }
+  const a = b.a; let n = b.n;
+  a[n++] = p[0]; a[n++] = p[1]; a[n++] = p[2]; a[n++] = c[0]; a[n++] = c[1]; a[n++] = c[2];
+  a[n++] = v[0]; a[n++] = v[1]; a[n++] = v[2]; a[n++] = seed; a[n++] = flag; b.n = n;
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scl = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const mul = (a, b) => [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+const fract = x => x - Math.floor(x);
+
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z); if (Math.hypot(...X) < 1e-3) X = [1, 0, 0]; X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+function petalSurface(o) {
+  const N = 140, R = new Float32Array(N + 1), Zt = new Float32Array(N + 1), PH = new Float32Array(N + 1);
+  let r = 0.03 * o.L, z = 0;
+  for (let i = 0; i <= N; i++) {
+    const u = i / N, ph = o.phi0 + o.a1 * u + o.a2 * u * u * u;
+    R[i] = r; Zt[i] = z; PH[i] = ph;
+    r += Math.sin(ph) * o.L / N; z += Math.cos(ph) * o.L / N;
+  }
+  const ca = Math.cos(o.az), sa = Math.sin(o.az);
+  const width = u => o.W * Math.pow(Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.78)), 0.72);
+  function pos(u, v) {
+    const uc = clamp(u, 0, 1), f = uc * N, i = Math.min(N - 1, f | 0), t = f - i;
+    const rr = R[i] + (R[i + 1] - R[i]) * t, zz = Zt[i] + (Zt[i + 1] - Zt[i]) * t, ph = PH[i] + (PH[i + 1] - PH[i]) * t;
+    const w = width(uc);
+    const nr = -Math.cos(ph), nz = Math.sin(ph);
+    const tw = o.tw * uc, ct = Math.cos(tw), st = Math.sin(tw);
+    const off = w * (-o.k * v * v
+      + o.ruf * Math.sin(uc * o.fr + o.ph + v * 1.3) * v * v * smooth(0.15, 0.6, uc)
+      + o.ruf * 0.5 * Math.sin(uc * o.fr * 2.3 + o.ph * 2 - v * 2.0) * Math.abs(v) * v * v * uc
+      - 0.10 * Math.exp(-(v * v) / 0.02));
+    const sv = v * w;                      // across
+    const sideAmt = sv * ct - off * st, nAmt = sv * st + off * ct;
+    const rad = rr + nr * nAmt, zloc = zz + nz * nAmt, tang = sideAmt + o.bend * uc * uc * o.L;
+    return [ca * rad - sa * tang, sa * rad + ca * tang, zloc];
+  }
+  function inner(u) { const i = Math.round(clamp(u, 0, 1) * N), ph = PH[i]; return [-Math.cos(ph) * ca, -Math.cos(ph) * sa, Math.sin(ph)]; }
+  return { pos, width, inner };
+}
+
+const C = { leafD: [0.06, 0.19, 0.07], leafL: [0.20, 0.38, 0.15], vein: [0.32, 0.50, 0.24] };
+
+// Foliage: the original pointed petal surface is exactly right for peony leaflets.
+// Glossy dark green with a pale midrib and fine side veins; a few soft hairs keep the shimmer.
+function addPetal(fr, o, mode, nPts, nHair) {
+  const S = petalSurface(o);
+  for (let i = 0; i < nPts; i++) {
+    const u = Math.pow(rand(), 0.85), v = rnd(-1, 1), av = Math.abs(v);
+    const P = S.pos(u, v), e = 0.004;
+    const Pu = S.pos(u + e, v), Pv = S.pos(u, v + e);
+    let nl = norm(cross([Pu[0] - P[0], Pu[1] - P[1], Pu[2] - P[2]], [Pv[0] - P[0], Pv[1] - P[1], Pv[2] - P[2]]));
+    const ni = S.inner(u); if (nl[0] * ni[0] + nl[1] * ni[1] + nl[2] * ni[2] < 0) nl = [-nl[0], -nl[1], -nl[2]];
+    let n = fr.dir(nl);
+    const W = fr.pt(P);
+    if (n[2] < 0) n = [-n[0], -n[1], -n[2]];
+    let c = mix3(C.leafD, C.leafL, 0.25 + 0.5 * rand() * u);
+    if (av < 0.05) c = mix3(c, C.vein, 0.7);                                            // midrib
+    c = mix3(c, C.vein, 0.35 * Math.pow(0.5 + 0.5 * Math.cos((u * 11 - av * 3.5) * Math.PI), 28) * (1 - av));   // side veins
+    const diff = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+    let sh = (0.36 + 0.8 * diff) * (0.55 + 0.45 * smooth(0, 0.3, u)) * (0.9 + 0.2 * rand());
+    if (rand() < 0.03) sh *= 1.4;                     // glossy glints
+    c = [Math.min(1, c[0] * sh), Math.min(1, c[1] * sh), Math.min(1, c[2] * sh)];
+    put(PTS, W, c, [0, 0, 0], rand(), 0);
+    if (i % 14 === 0) surfSamples.push(W);
+  }
+  for (let i = 0; i < nHair; i++) {
+    const u = 0.06 + 0.94 * Math.pow(rand(), 0.8), v = rand() < 0.5 ? -1 : 1;
+    const P = S.pos(u, v), Q = S.pos(Math.min(1.02, u + 0.03 * rnd(-1, 2)), v * 1.3);
+    let d = norm([Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]]);
+    d = norm([d[0] + rnd(-.45, .45), d[1] + rnd(-.45, .45), d[2] + rnd(-.45, .45)]);
+    const len = o.L * rnd(0.015, 0.045);
+    const W = fr.pt(P), V = fr.dir(d).map(x => x * len), seed = rand();
+    put(HAIR, W, [0.45, 0.6, 0.3], V, seed, 0); put(HAIR, W, [0.7, 0.8, 0.55], V, seed, 1);
+  }
+}
+
+// Peony foliage: a leaf divided into three lance-shaped leaflets fanning from one point.
+function addPeonyLeaf(origin, axis, az, L) {
+  [-0.55, 0, 0.55].forEach((d, j) => {
+    const l = L * (j === 1 ? 1 : 0.78) * rnd(0.92, 1.06);
+    addPetal(frame(origin, axis), { L: l, W: l * 0.14, az: az + d + rnd(-.1, .1), phi0: rnd(0.95, 1.3), a1: rnd(0.2, 0.5), a2: rnd(0, 0.4),
+      tw: rnd(-.4, .4), bend: rnd(-.08, .08), k: 0.45, ruf: 0.04, fr: 9, ph: rnd(0, TAU) }, 'leaf', Math.round(5200 * l), 5);
+  });
+}
+
+function addStem(a, ctrl, b, rad) {
+  for (let i = 0; i < 4200; i++) {
+    const t = rand(), m = 1 - t, th = rnd(0, TAU);
+    const c = [0, 1, 2].map(q => m * m * a[q] + 2 * m * t * ctrl[q] + t * t * b[q]);
+    const n = [Math.cos(th), 0, Math.sin(th)];
+    const p = [c[0] + n[0] * rad, c[1], c[2] + n[2] * rad];
+    const sh = (0.25 + 0.75 * Math.max(0, n[0] * LIGHT[0] + Math.abs(n[2]) * LIGHT[2])) * rnd(0.8, 1.15);
+    put(PTS, p, [0.22 * sh, 0.42 * sh, 0.13 * sh], [0, 0, 0], rand(), 0);
+    if (i % 40 === 0) surfSamples.push(p);
+  }
+}
+
+// =============================================================================================
+// PEONY
+// =============================================================================================
+
+// Palettes taken from the reference photographs. Per petal: deep = heart accent, base = petal base,
+// body = main colour, edge = pale translucent rim, back = underside, shadow = tint shadows sink into.
+const PEONY_PAL = {
+  blush: { deep: [0.93, 0.46, 0.58], base: [0.97, 0.63, 0.70], body: [1.0, 0.80, 0.83], edge: [1.0, 0.93, 0.93], back: [0.95, 0.70, 0.75], shadow: [1.0, 0.74, 0.78] },
+  baby:  { deep: [0.95, 0.50, 0.66], base: [0.98, 0.68, 0.77], body: [1.0, 0.84, 0.88], edge: [1.0, 0.95, 0.96], back: [0.97, 0.75, 0.81], shadow: [1.0, 0.76, 0.82] },
+  dusty: { deep: [0.74, 0.34, 0.42], base: [0.86, 0.52, 0.58], body: [0.94, 0.70, 0.73], edge: [0.99, 0.88, 0.88], back: [0.87, 0.60, 0.64], shadow: [0.98, 0.74, 0.78] },
+  mauve: { deep: [0.80, 0.42, 0.58], base: [0.90, 0.60, 0.71], body: [0.96, 0.77, 0.83], edge: [0.99, 0.91, 0.93], back: [0.90, 0.68, 0.75], shadow: [0.98, 0.76, 0.84] },
+  ivory: { deep: [0.93, 0.80, 0.58], base: [0.96, 0.90, 0.76], body: [1.0, 0.97, 0.91], edge: [1.0, 1.0, 0.98], back: [0.95, 0.92, 0.84], shadow: [1.0, 0.88, 0.72] },
+  white: { deep: [0.97, 0.86, 0.84], base: [0.98, 0.93, 0.90], body: [1.0, 0.98, 0.97], edge: [1.0, 1.0, 1.0], back: [0.96, 0.94, 0.93], shadow: [1.0, 0.86, 0.86], fleck: [0.82, 0.22, 0.42] },
+  // From the vase-of-peonies reference: clear, slightly cool rose-pink with hot-pink depths and petal
+  // tips fading almost to silver-white; one pale blush-white with a pink heart; one lilac-orchid.
+  rose:       { deep: [0.84, 0.24, 0.45], base: [0.92, 0.42, 0.57], body: [0.97, 0.60, 0.71], edge: [1.0, 0.88, 0.90], back: [0.93, 0.52, 0.63], shadow: [0.96, 0.62, 0.74] },
+  hot:        { deep: [0.79, 0.13, 0.37], base: [0.89, 0.31, 0.50], body: [0.96, 0.49, 0.64], edge: [1.0, 0.83, 0.88], back: [0.90, 0.41, 0.56], shadow: [0.95, 0.57, 0.72] },
+  orchid:     { deep: [0.78, 0.32, 0.56], base: [0.88, 0.50, 0.68], body: [0.94, 0.66, 0.79], edge: [0.99, 0.89, 0.93], back: [0.89, 0.58, 0.72], shadow: [0.93, 0.66, 0.84] },
+  blushwhite: { deep: [0.94, 0.52, 0.62], base: [0.97, 0.76, 0.80], body: [1.0, 0.91, 0.90], edge: [1.0, 0.98, 0.97], back: [0.97, 0.86, 0.86], shadow: [1.0, 0.80, 0.82] },
+};
+const PEONY_DENS = 36000;           // particles per unit^2 of petal surface
+
+// One peony petal, in the flower's local frame (z = flower axis).
+// Spine: starts at radius r0 / height z0 and bends with tilt phi(u) = phi0 + a1*u + a2*u^2 from the axis.
+// Cross-section: a true arc of total angle `cup` (spoon-shaped, no stretching when deeply cupped).
+// Outline: narrow claw at the base, widest at `um`, rounded tip; sides gently lobed; tip notched (`notch`).
+// Surface detail: roll (edges turn back), ruf (wavy sides), tipw (wavy tip), fold (lengthwise pleats),
+// crk (crumple), tw (twist along the length), bend (sideways sweep).
+function peonyPetalSurface(o) {
+  const L = o.L, N = 120;
+  const R = new Float32Array(N + 1), Zt = new Float32Array(N + 1), PH = new Float32Array(N + 1);
+  let r = o.r0, z = o.z0;
+  for (let i = 0; i <= N; i++) {
+    const u = i / N, ph = o.phi0 + o.a1 * u + o.a2 * u * u;
+    R[i] = r; Zt[i] = z; PH[i] = ph;
+    r += Math.sin(ph) * L / N; z += Math.cos(ph) * L / N;
+  }
+  const ca = Math.cos(o.az), sa = Math.sin(o.az);
+  const UM = o.um ?? 0.6, CLAW = o.claw ?? 0.14;
+  const widthF = u => {
+    const core = u < UM ? CLAW + (1 - CLAW) * Math.pow(Math.sin(0.5 * Math.PI * u / UM), 0.8)
+                        : Math.pow(Math.max(0, 1 - ((u - UM) / (1 - UM)) ** 2), 0.55);
+    return o.W * core * (1 + o.lobe * Math.sin(u * 7.0 + o.s1));
+  };
+  const reachF = v => 1 - o.notch * (0.5 * (0.5 + 0.5 * Math.sin(v * 5.1 + o.s2)) ** 2
+    + 0.3 * (0.5 + 0.5 * Math.sin(v * 11.3 + o.s3)) ** 3 + 0.2 * (0.5 + 0.5 * Math.sin(v * 23.0 + o.s1)) ** 4);
+  // outline and tip-notch profiles are sampled once into tables: they are queried several times per
+  // particle, and this saves a large share of the build time
+  const T = 256, WT = new Float32Array(T + 1), RT = new Float32Array(T + 1);
+  for (let i = 0; i <= T; i++) { WT[i] = widthF(i / T); RT[i] = reachF(i / T * 2 - 1); }
+  const lerpT = (A, x) => { const f = clamp(x, 0, 1) * T, i = Math.min(T - 1, f | 0), t = f - i; return A[i] + (A[i + 1] - A[i]) * t; };
+  const width = u => lerpT(WT, u);
+  const reach = v => lerpT(RT, (v + 1) / 2);
+  const spine = u => {
+    const uc = clamp(u, 0, 1), f = uc * N, i = Math.min(N - 1, f | 0), t = f - i;
+    return [R[i] + (R[i + 1] - R[i]) * t, Zt[i] + (Zt[i + 1] - Zt[i]) * t, PH[i] + (PH[i + 1] - PH[i]) * t];
+  };
+  const fold = (u, v) => Math.sin(v * o.nfold + o.s1);
+  function pos(u, v) {
+    const uc = clamp(u, 0, 1), [rr, zz, ph] = spine(uc), w = width(uc), av = Math.abs(v);
+    let side, nrm;
+    if (Math.abs(o.cup) < 1e-3) { side = v * w; nrm = 0; }
+    else { const th = o.cup * v; side = Math.sin(th) / o.cup * w; nrm = (1 - Math.cos(th)) / o.cup * w; }
+    nrm += w * (
+      - o.roll * smooth(0.7, 1, av) ** 2
+      + o.ruf * smooth(0.3, 1, uc) * Math.pow(av, 1.5) * Math.sin(uc * o.rf + o.s2 + v * 1.7)
+      + o.tipw * smooth(0.55, 1, uc) * Math.sin(v * o.tf + o.s3)
+      + o.fold * uc * fold(uc, v)
+      + o.crk * Math.sin(uc * 19 + v * 5.3 + o.s2) * Math.sin(v * 11 - uc * 7 + o.s3)
+      // frl: fine frill right at the rim - the delicate rippled edge of a peony petal
+      + (o.frl || 0) * smooth(0.78, 1, Math.max(av, uc)) * Math.sin(uc * 41 + v * 29 + o.s1) * Math.sin(v * 17 - uc * 23 + o.s3));
+    const tw = o.tw * uc, ct = Math.cos(tw), st = Math.sin(tw);
+    const sAmt = side * ct - nrm * st, nAmt = side * st + nrm * ct;
+    const rad = rr - Math.cos(ph) * nAmt, zl = zz + Math.sin(ph) * nAmt, tang = sAmt + o.bend * uc * uc * L;
+    return [ca * rad - sa * tang, sa * rad + ca * tang, zl];
+  }
+  // direction of the petal's inner (upper) face at u, for orienting normals
+  const inner = u => { const ph = spine(u)[2]; return [-Math.cos(ph) * ca, -Math.cos(ph) * sa, Math.sin(ph)]; };
+  return { pos, width, reach, fold, inner };
+}
+
+// Fill one peony petal with particles.
+// Low-discrepancy (R2) sampling, weighted by area, gives even, solid coverage with no clumps or holes;
+// ~7% extra particles trace the outline so every petal boundary reads crisply.
+function addPeonyPetal(fr, o, n) {
+  const S = peonyPetalSurface(o), P = o.pal, FL = o.FL, wMax = o.W * (1 + o.lobe);
+  // Evaluate the surface once on a grid (sized to the particle count, fine enough for the rim frill),
+  // with normals from the grid itself; each particle then interpolates. This replaces three full surface
+  // evaluations per particle and is most of the build-time saving.
+  const Gu = Math.min(96, Math.max(24, Math.round(Math.sqrt(n) * 0.75))), Gv = Math.max(18, Math.round(Gu * 0.75));
+  const GP = new Float32Array((Gu + 1) * (Gv + 1) * 3), GN = new Float32Array(GP.length);
+  const gi = (iu, iv) => (iu * (Gv + 1) + iv) * 3;
+  for (let iu = 0; iu <= Gu; iu++) for (let iv = 0; iv <= Gv; iv++) { const p = S.pos(iu / Gu, iv / Gv * 2 - 1), k = gi(iu, iv); GP[k] = p[0]; GP[k + 1] = p[1]; GP[k + 2] = p[2]; }
+  for (let iu = 0; iu <= Gu; iu++) {
+    const inn = S.inner(iu / Gu), a0 = Math.max(0, iu - 1), a1 = Math.min(Gu, iu + 1);
+    for (let iv = 0; iv <= Gv; iv++) {
+      const b0 = Math.max(0, iv - 1), b1 = Math.min(Gv, iv + 1), A = gi(a1, iv), Bq = gi(a0, iv), Cq = gi(iu, b1), Dq = gi(iu, b0);
+      let nn = norm(cross([GP[A] - GP[Bq], GP[A + 1] - GP[Bq + 1], GP[A + 2] - GP[Bq + 2]], [GP[Cq] - GP[Dq], GP[Cq + 1] - GP[Dq + 1], GP[Cq + 2] - GP[Dq + 2]]));
+      if (dot(nn, inn) < 0) nn = scl(nn, -1);
+      const k = gi(iu, iv); GN[k] = nn[0]; GN[k + 1] = nn[1]; GN[k + 2] = nn[2];
+    }
+  }
+  const sample = (G, u, v) => {
+    const fu = clamp(u, 0, 1) * Gu, fv = clamp((v + 1) / 2, 0, 1) * Gv;
+    const iu = Math.min(Gu - 1, fu | 0), iv = Math.min(Gv - 1, fv | 0), tu = fu - iu, tv = fv - iv;
+    const k00 = gi(iu, iv), k10 = gi(iu + 1, iv), k01 = gi(iu, iv + 1), k11 = gi(iu + 1, iv + 1), r = [0, 0, 0];
+    for (let q = 0; q < 3; q++) r[q] = (G[k00 + q] * (1 - tv) + G[k01 + q] * tv) * (1 - tu) + (G[k10 + q] * (1 - tv) + G[k11 + q] * tv) * tu;
+    return r;
+  };
+  const g1 = rand(), g2 = rand(), nEdge = Math.round(n * 0.07);
+  for (let i = 0; i < n + nEdge; i++) {
+    let u, v, um;
+    if (i < n) {
+      v = fract(g1 + i * 0.7548776662) * 2 - 1; um = S.reach(v);
+      u = fract(g2 + i * 0.5698402910) * um;
+      if (rand() * wMax > S.width(u)) continue;                         // keep density even per area
+      // inner petals: their lower part is always buried under the layers above, so spend fewer
+      // particles there and more on the visible, ruffled upper part
+      if (o.thinBase) { const ub = 0.45 * um; if (u < ub && rand() > 0.3 + 0.7 * u / ub) continue; }
+    } else if (rand() < 0.55) {                                         // side edges
+      v = (rand() < 0.5 ? -1 : 1) * rnd(0.985, 1); um = S.reach(v); u = rand() * um;
+    } else {                                                            // frilled tip
+      v = rnd(-1, 1); um = S.reach(v); u = um * rnd(0.985, 1);
+    }
+    const av = Math.abs(v), tipT = u / um;
+    const P0 = sample(GP, u, v), nl = norm(sample(GN, u, v));
+    let n3 = fr.dir(nl);
+    const showsInner = n3[2] > 0; if (!showsInner) n3 = scl(n3, -1);
+
+    // colour: deeper at the petal base and in the flower's heart, pale translucent edges
+    let c = mix3(P.base, P.body, smooth(0.04, 0.5, u));
+    c = mix3(c, P.deep, o.deep * (1 - smooth(0.0, 0.6, u)));
+    c = mix3(c, P.edge, clamp(smooth(0.6, 1, tipT) * 0.68 + smooth(0.84, 1, av) * 0.42));   // silvery tips and rims
+    if (!showsInner) c = mix3(c, P.back, 0.25);
+    if (P.fleck && o.fleck && tipT > 0.93 && Math.sin(v * 31 + o.s2) > 0.55) c = mix3(c, P.fleck, 0.6);   // raspberry flecks
+    c = scl(c, 1 - 0.07 * (0.5 - 0.5 * S.fold(u, v)) * u);              // pleat valleys slightly darker
+
+    // light: soft wrap-around diffuse, a sheen where thin petals turn edge-on, and occlusion where
+    // a petal's base tucks under its neighbours and deep inside the flower
+    const wrap = clamp((dot(n3, LIGHT) + 0.45) / 1.45);
+    const sheen = 0.12 * (1 - Math.abs(n3[2]));
+    const rl = Math.hypot(P0[0], P0[1]) / FL, zl = P0[2] / FL;
+    const occ = (0.5 + 0.5 * smooth(0, 0.4, u)) * (1 - 0.3 * (1 - smooth(0.1, 0.6, rl)) * (1 - smooth(0.15, 0.55, zl))) * o.ao;
+    let sh = (0.3 + 0.8 * wrap + sheen) * occ * (0.98 + 0.04 * rand());       // sunlit tips, deep folds
+    // thin rims catch the light. The brightening fades in across a narrow band (not just on the outline
+    // particles), so the rim reads as one clean line instead of a checker of light and dark squares.
+    const rimF = i >= n ? 1 : Math.max(smooth(0.9, 1, av), smooth(0.92, 1, tipT));
+    sh += (Math.max(sh, 0.82) - sh) * rimF;
+    c = mix3(c, mul(c, P.shadow), clamp(1.05 - sh));                    // shadows deepen the tint, never grey
+    const W = fr.pt(P0);
+    put(PTS, W, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    if (i % 45 === 0) surfSamples.push(W);
+  }
+}
+
+// A complete double peony. open: 1 = fully bloomed, ~0.3 = a closed, cup-shaped flower just opening.
+//  Layer 1  guard petals    largest, broadest, cupped into a wide bowl; some flop gently outward
+//  Layer 2  middle rings    medium, more upright, deeply cupped, overlapping the guards
+//  Layer 3  inner ring      smaller, tightly curled in over the centre, crumpling
+//  Layer 4  centre          dozens of small crumpled petaloids at random angles: the fluffy heart
+// Rings are randomly offset and jittered (never a rose-like spiral or a daisy-like star).
+function addPeony(center, axis, L, pal, open = 1) {
+  const fr = frame(center, axis), base = rnd(0, TAU), cl = 1 - open;
+  const petal = (o, dens = PEONY_DENS) => {
+    const p = { lobe: rnd(0.02, 0.06), s1: rnd(0, TAU), s2: rnd(0, TAU), s3: rnd(0, TAU), pal, FL: L, tw: 0, bend: 0, fleck: false, ...o };
+    const n = Math.round(dens * p.L * p.W * 2 * 0.72 / 0.85);
+    JOBS.push(() => addPeonyPetal(fr, p, n));                        // particles are generated later, a few petals per frame
+  };
+
+  if (open < 0.6) {
+    // Opening flower: a smooth globe. Broad petals wrap upward and inward, each ring nested inside the
+    // last; only a glimpse of ruffled petals shows at the opening on top.
+    [
+      // half-width ~ globe circumference / petal count, cup arc ~ half-width / globe radius
+      { n: 7, len: 0.78, W: 0.45, r0: 0.06, phi0: 1.0,  a1: -1.3,  cup: 1.00, ao: 1.0 },
+      { n: 8, len: 0.68, W: 0.45, r0: 0.07, phi0: 0.78, a1: -1.35, cup: 1.05, ao: 0.95 },
+      { n: 9, len: 0.56, W: 0.42, r0: 0.07, phi0: 0.55, a1: -1.4,  cup: 1.10, ao: 0.9 },
+    ].forEach((g, gi) => {
+      const off = rnd(0, TAU);
+      for (let j = 0; j < g.n; j++) {
+        const len = L * g.len * rnd(0.93, 1.07);
+        petal({
+          L: len, W: len * g.W * rnd(0.92, 1.08), az: off + (j + rnd(-.2, .2)) * TAU / g.n, r0: g.r0 * L, z0: 0.02 * L * gi,
+          phi0: g.phi0 + 0.25 * open + rnd(-.06, .06), a1: g.a1 + 0.6 * open + rnd(-.1, .1), a2: rnd(-0.2, 0.05),
+          cup: g.cup * rnd(0.9, 1.1), roll: 0.03, ruf: rnd(0.04, 0.08), rf: rnd(8, 12), tipw: rnd(0.04, 0.07), tf: rnd(6, 10),
+          fold: 0.03, nfold: rnd(4, 6), crk: 0, notch: rnd(0.03, 0.06), tw: rnd(-.15, .15), bend: rnd(-.04, .04), ao: g.ao, deep: 0.05 * gi,
+          claw: 0.32, um: 0.5,                                        // broad base and shoulders: a smooth, round ball
+        }, PEONY_DENS * 1.2);
+      }
+    });
+    for (let k = 0; k < 18; k++) {
+      const len = L * rnd(0.16, 0.24);
+      petal({
+        L: len, W: len * rnd(0.5, 0.65), az: rnd(0, TAU), r0: 0.08 * L * Math.sqrt(rand()), z0: L * rnd(0.3, 0.42),
+        phi0: rnd(0.1, 0.7), a1: rnd(-0.9, -0.2), a2: rnd(-0.3, 0.2), cup: rnd(0.6, 0.9), roll: 0, ruf: rnd(0.15, 0.25), rf: rnd(10, 16),
+        tipw: rnd(0.06, 0.12), tf: rnd(7, 11), fold: 0.04, nfold: rnd(4, 7), crk: 0.03, notch: rnd(0.06, 0.12),
+        tw: rnd(-.6, .6), bend: rnd(-.1, .1), ao: 0.85, deep: 0.3, fleck: true,
+      });
+    }
+    return;
+  }
+
+  // layer 1: guard petals, overlapping all round so the flower's outline is a full, rounded cup
+  const ng = 7 + (rand() < 0.5 ? 1 : 0);
+  for (let i = 0; i < ng; i++) {
+    const len = L * rnd(0.66, 0.8) * (1 - 0.15 * cl), droop = open > 0.7 && rand() < 0.3;
+    petal({
+      L: len, W: len * rnd(0.52, 0.62), az: base + (i + rnd(-.2, .2)) * TAU / ng, r0: 0.06 * L, z0: 0,
+      phi0: rnd(1.25, 1.45) - 0.35 * cl, a1: droop ? rnd(-0.2, 0.1) : rnd(-0.85, -0.55) - 0.6 * cl, a2: droop ? rnd(0.3, 0.7) : rnd(-0.3, 0.1),
+      cup: rnd(0.55, 0.8), roll: droop ? 0.15 : 0.08, ruf: rnd(0.14, 0.22) * open, rf: rnd(9, 15), tipw: rnd(0.1, 0.16) * open, tf: rnd(7, 12),
+      fold: 0.06, nfold: rnd(4, 7), crk: 0.012, frl: 0.05 * open, notch: rnd(0.05, 0.1), tw: rnd(-.25, .25), bend: rnd(-.06, .06), ao: 1, deep: 0.04,
+    }, PEONY_DENS * 1.35);                                           // extra density: ruffles stretch the surface
+  }
+  const rings = [                                                    // layers 2 and 3
+    { n: 11, len: 0.58, W: 0.52, r0: 0.08, z0: 0.02, phi0: 0.95, a1: -0.70, a2: -0.20, cup: 0.75, ruf: 0.26, crk: 0.015, ao: 0.97, deep: 0.08 },
+    { n: 16, len: 0.50, W: 0.48, r0: 0.10, z0: 0.06, phi0: 0.62, a1: -0.65, a2: -0.25, cup: 0.85, ruf: 0.30, crk: 0.025, ao: 0.94, deep: 0.16 },
+    { n: 20, len: 0.42, W: 0.46, r0: 0.12, z0: 0.12, phi0: 0.35, a1: -0.70, a2: -0.30, cup: 0.95, ruf: 0.34, crk: 0.04,  ao: 0.92, deep: 0.26 },
+  ];
+  rings.forEach(g => {
+    const off = rnd(0, TAU);
+    for (let j = 0; j < g.n; j++) {
+      const len = L * g.len * rnd(0.88, 1.12);
+      petal({
+        L: len, W: len * g.W * rnd(0.88, 1.12), az: off + (j + rnd(-.3, .3)) * TAU / g.n, r0: g.r0 * L * rnd(0.8, 1.2), z0: g.z0 * L,
+        phi0: g.phi0 + rnd(-.12, .12) - 0.3 * cl, a1: g.a1 + rnd(-.2, .2) - 0.5 * cl, a2: g.a2 + rnd(-.15, .15),
+        cup: g.cup * rnd(0.85, 1.15), roll: 0.02, ruf: g.ruf * rnd(0.7, 1.3) * (0.4 + 0.6 * open), rf: rnd(10, 18),
+        tipw: rnd(0.06, 0.12) * (0.4 + 0.6 * open), tf: rnd(8, 14), fold: rnd(0.03, 0.06), nfold: rnd(4, 8), crk: g.crk,
+        notch: rnd(0.06, 0.12), tw: rnd(-.35, .35), bend: rnd(-.08, .08), ao: g.ao, deep: g.deep, frl: 0.04, thinBase: true,
+      }, PEONY_DENS * 1.2);
+    }
+  });
+  // layer 4: the fluffy heart. Petaloids fill a dome rising well above the cup: those near the middle
+  // stand tallest and most upright, those further out lean outward, each crumpled at its own angle.
+  const nc = Math.round(rnd(125, 140) * (0.35 + 0.65 * open));
+  for (let k = 0; k < nc; k++) {
+    const len = L * rnd(0.17, 0.3), q = Math.sqrt(rand()), r0 = 0.21 * L * q;
+    petal({
+      L: len, W: len * rnd(0.5, 0.66), az: rnd(0, TAU), r0, z0: L * rnd(0.15, 0.42) * (1 - 0.4 * q) * (0.6 + 0.4 * open),
+      phi0: 0.25 + 1.0 * q + rnd(-0.4, 0.4) - 0.3 * cl, a1: rnd(-1.0, 0.0), a2: rnd(-0.4, 0.3), cup: rnd(0.6, 1.0), roll: 0,
+      ruf: rnd(0.24, 0.38), rf: rnd(10, 18), tipw: rnd(0.1, 0.18), tf: rnd(7, 13), fold: rnd(0.03, 0.06), nfold: rnd(4, 7),
+      crk: rnd(0.02, 0.045), frl: 0.035, notch: rnd(0.08, 0.15), tw: rnd(-0.8, 0.8), bend: rnd(-.12, .12), ao: 0.86, deep: 0.36,
+      fleck: true, thinBase: true,
+    }, PEONY_DENS * 1.1);
+  }
+}
+
+// Peony bud: a firm round ball cupped in broad green sepals with reddish margins (as in the reference
+// photo), a pair of narrow leafy bracts, and - when `show` > 0 - pink petals blushing through at the top,
+// with faint seams where the wrapped petals overlap.
+const SEPAL_PAL = { deep: [0.30, 0.46, 0.18], base: [0.34, 0.50, 0.20], body: [0.50, 0.68, 0.30], edge: [0.74, 0.32, 0.32], back: [0.38, 0.52, 0.22], shadow: [0.85, 1.0, 0.80] };
+function addPeonyBud(center, axis, R, pal, show = 0) {
+  // the green itself is flushed with pink as the bud colours up, as in the reference
+  const fr = frame(center, axis), base = rnd(0, TAU), green = mix3([0.56, 0.72, 0.36], [0.86, 0.62, 0.60], 0.35 * show);
+  const n = Math.round(PEONY_DENS * 4 * Math.PI * R * R * 1.2);
+  for (let i = 0; i < n; i++) {                                      // the bud itself
+    const z = rnd(-1, 1), th = rnd(0, TAU), s = Math.sqrt(1 - z * z), x = s * Math.cos(th), y = s * Math.sin(th);
+    const tz = (z + 1) / 2, pink = show * smooth(0.2, 0.8, tz);      // pink petals show over the upper half
+    let c = mix3(green, mix3(pal.base, pal.body, tz), pink);
+    const seam = fract((th - base) * 5 / TAU + 0.15 * Math.sin(z * 3 + base));
+    if (pink > 0.2 && seam < 0.035) c = mix3(c, pal.deep, 0.5);
+    let nn = fr.dir([x, y, z * 0.92]); if (nn[2] < 0) nn = scl(nn, -1);
+    const sh = (0.4 + 0.7 * clamp((dot(nn, LIGHT) + 0.4) / 1.4)) * (0.97 + 0.06 * rand());
+    const W = fr.pt([x * R, y * R, R + z * R * 0.92]);
+    put(PTS, W, c.map(q => Math.min(1, q * sh)), [0, 0, 0], rand(), 0);
+    if (i % 45 === 0) surfSamples.push(W);
+  }
+  const ns = 5;
+  for (let i = 0; i < ns; i++) {                                     // sepals hugging the lower ball
+    const len = R * rnd(1.3, 1.6) * (1 - 0.45 * show);              // sepals part as the petals swell
+    addPeonyPetal(fr, {
+      L: len, W: len * 0.45, az: base + 0.6 + i * TAU / ns + rnd(-.2, .2), r0: 0.2 * R, z0: 0.02 * R,
+      phi0: 1.35, a1: -len / (R * 1.08) * rnd(0.9, 1.05), a2: 0, cup: 0.7, roll: 0.04, ruf: 0.03, rf: 8, tipw: 0.04, tf: 6,
+      fold: 0.01, nfold: 5, crk: 0, notch: 0.04, tw: rnd(-.2, .2), bend: 0, ao: 1, deep: 0, lobe: 0.03,
+      s1: rnd(0, TAU), s2: rnd(0, TAU), s3: rnd(0, TAU), pal: SEPAL_PAL, FL: 2 * R, um: 0.45, claw: 0.3, fleck: false,
+    }, Math.round(PEONY_DENS * 1.3 * len * len * 0.65));
+  }
+  for (let i = 0; i < 2; i++)                                        // narrow leafy bracts
+    addPetal(fr, { L: R * rnd(1.8, 2.4), W: R * 0.22, az: base + i * Math.PI + rnd(-.4, .4), phi0: rnd(1.3, 1.6), a1: rnd(0.2, 0.5), a2: rnd(0, 0.3),
+      tw: rnd(-.3, .3), bend: rnd(-.05, .05), k: 0.4, ruf: 0.03, fr: 8, ph: rnd(0, TAU) }, 'leaf', 1500, 4);
+}
+
+// ?solo=<palette>[&open=0..1] renders a single large peony on its own: a close-up for inspecting anatomy.
+const QS = new URLSearchParams(location.search), SOLO = QS.get('solo');
+
+// The scene is built progressively. buildScene() only lays out the sculpture and queues work in JOBS:
+// functions generate particles; { flush } markers close a finished piece (a flower, a bud, the greenery),
+// which is then uploaded to the GPU as its own buffer and starts drawing immediately. The render loop
+// works through the queue a few petals per frame, so the page responds at once and each flower blooms
+// into view as soon as it is complete, instead of the screen staying blank while everything is built.
+const JOBS = [];
+const flushJob = (c, grow) => JOBS.push({ flush: true, c, grow });
+
+function buildScene() {
+  if (SOLO !== null) {
+    const c = [0, -0.35, 0];
+    addPeony(c, [0, 0.45, 1], 1.55, PEONY_PAL[SOLO] || PEONY_PAL.blush, parseFloat(QS.get('open') ?? '1'));
+    flushJob(c, true);
+    return;
+  }
+  // A floating sculpture of five peonies: three large focal blooms, a medium dusty-rose flower turned
+  // away to the side, and a white flower just opening; buds and leaves knit them together, and every
+  // stem sweeps down to one shared root. Heads face different ways and sit at different depths.
+  const root = [0.12, -2.5, -0.35];
+  const F = [
+    { c: [-0.25, 0.20, 0.40],  a: [-0.15, 0.25, 1.0],  L: 0.95, pal: 'rose',       open: 1 },
+    { c: [0.72, 0.62, 0.05],   a: [0.45, 0.35, 0.85],  L: 0.88, pal: 'blushwhite', open: 1 },
+    { c: [0.50, -0.62, 0.30],  a: [0.25, -0.30, 1.0],  L: 0.84, pal: 'hot',        open: 0.95 },
+    { c: [-0.98, -0.50, 0.0],  a: [-0.70, -0.20, 0.7], L: 0.66, pal: 'orchid',     open: 0.85 },
+    { c: [-0.75, 1.00, -0.15], a: [-0.40, 0.50, 0.75], L: 0.66, pal: 'rose',       open: 0.3 },
+  ];
+  const buds = [
+    { c: [0.10, 1.28, -0.25],  a: [0.1, 1, 0.3],    R: 0.14, pal: 'hot',    show: 0.95 },
+    { c: [1.40, -0.10, -0.15], a: [1, 0.25, 0.4],   R: 0.12, pal: 'rose',   show: 0.8 },
+    { c: [-1.45, 0.35, -0.20], a: [-1, 0.5, 0.3],   R: 0.11, pal: 'orchid', show: 0.7 },
+    { c: [-0.10, -1.25, 0.15], a: [0.05, -0.5, 1],  R: 0.12, pal: 'rose',   show: 0.55 },
+    { c: [1.15, 1.30, -0.35],  a: [0.5, 1, 0.2],    R: 0.10, pal: 'hot',    show: 0.65 },
+  ];
+  // greenery first (quick, and it frames the flowers): one small job per stem and per leaf, so no single
+  // frame does much work
+  for (const f of [...F, ...buds]) JOBS.push(() => {
+    const ax = norm(f.a), back = [f.c[0] - ax[0] * 0.7, f.c[1] - ax[1] * 0.7 - 0.3, f.c[2] - ax[2] * 0.7];
+    addStem(f.c, back, root, f.R ? 0.022 : 0.032);
+  });
+  // leaves fanning out from the gaps between the heads
+  for (const [x, y, z, az, l] of [[0.15, 0.95, -0.2, 1.2, 0.58], [-0.65, 0.45, -0.1, 2.4, 0.55], [0.95, 0.05, -0.1, -0.2, 0.58],
+                                  [-0.3, -0.75, 0.0, -2.0, 0.6], [0.1, -1.1, -0.1, -1.2, 0.52], [1.25, 0.95, -0.3, 0.6, 0.48], [-1.25, 0.05, -0.2, 2.9, 0.52]])
+    JOBS.push(() => addPeonyLeaf([x, y, z], [0, 0, 1], az, l));
+  flushJob([0, 0, 0], false);
+  F.forEach(f => { addPeony(f.c, f.a, f.L, PEONY_PAL[f.pal], f.open); flushJob(f.c, true); });   // focal blooms first
+  buds.forEach(b => { JOBS.push(() => addPeonyBud(b.c, b.a, b.R, PEONY_PAL[b.pal], b.show)); flushJob(b.c, true); });
+}
+
+// The faint lines threading through the sculpture, drawn between surface samples of everything built.
+function buildConnections() {
+  const bins = new Map(), bh = 0.022;
+  surfSamples.forEach((p, i) => { const k = Math.floor(p[1] / bh); if (!bins.has(k)) bins.set(k, []); bins.get(k).push(i); });
+  let made = 0, guard = 0;
+  while (made < 6000 && guard++ < 200000) {
+    const a = surfSamples[rand() * surfSamples.length | 0];
+    const row = bins.get(Math.floor(a[1] / bh) + (rand() * 3 | 0) - 1); if (!row) continue;
+    const b = surfSamples[row[rand() * row.length | 0]], dx = Math.abs(a[0] - b[0]);
+    if (dx < 0.25 || dx > 1.3) continue;
+    const z = Math.min(a[2], b[2]) - rnd(0.2, 0.5), g = rnd(0.3, 0.9);
+    const col = [g, g * 0.95, g * 0.93];
+    put(CONN, [a[0], a[1], z], col, [0, 0, 0], rand(), 0);
+    put(CONN, [b[0], b[1], z], col, [0, 0, 0], rand(), 0);
+    made++;
+  }
+}
+buildScene();
+
+const VS = `
+attribute vec3 aPos, aCol, aVec; attribute vec2 aSF;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair;
+uniform vec3 uC; uniform float uG;   // bloom-in: each newly built flower opens out from its centre uC (uG 0.55 -> 1)
+varying vec4 vC;
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+void main(){
+  float s = aSF.x, tip = aSF.y;
+  vec3 p = uC + (aPos - uC) * uG;
+  p += 0.04 * flow(p, uT);                                    // slow breathing float (smooth field: whole flowers move together)
+  p += 0.004 * flow(p*3.7 + 4.0, uT*1.9);                     // very faint ripple, so petal anatomy never distorts
+  p += 0.0015 * vec3(sin(uT*2.3 + s*90.0), cos(uT*2.9 + s*70.0), sin(uT*1.7 + s*50.0));  // delicate particle shimmer
+  vec3 hv = aVec * uHair * (0.7 + 0.5*sin(uT*1.4 + s*40.0));
+  hv += length(aVec) * 0.4 * vec3(sin(uT*2.1 + s*61.0), cos(uT*1.7 + s*47.0), sin(uT*1.3 + s*29.0));
+  p += tip * hv;
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.22)*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_PointSize = uPs * 6.0 / w;
+  vC = vec4(aCol, uAlpha * (1.0 - 0.45*tip));
+}`;
+const FS = `precision mediump float; varying vec4 vC; void main(){ gl_FragColor = vC; }`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uC', 'uG']) U[n] = gl.getUniformLocation(prog, n);
+
+function buf(arr) { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr.a.subarray(0, arr.n), gl.STATIC_DRAW); return { b, n: arr.n / 11 }; }
+// One GPU buffer per finished piece of the sculpture. After each upload the CPU-side buffers are reset
+// and reused, so the full particle set never has to sit in JavaScript memory at once.
+const chunks = [];
+let connB = null, jobAt = 0;
+function flushChunk(j, now) {
+  if (PTS.n) chunks.push({ pts: buf(PTS), hair: HAIR.n ? buf(HAIR) : null, c: j.c, grow: j.grow, born: now });
+  PTS.n = 0; HAIR.n = 0;
+}
+// Work through the build queue for ~12 ms per frame (and at most 40 jobs, so it always yields).
+// ?sync builds everything before the first frame instead (as the original did): useful for screenshots.
+const SYNC = QS.has('sync');
+function pump(now) {
+  const t0 = performance.now(), maxJobs = SYNC ? Infinity : 40, budget = SYNC ? Infinity : 12;
+  for (let k = 0; jobAt < JOBS.length && k < maxJobs && performance.now() - t0 < budget; k++) {
+    const j = JOBS[jobAt++];
+    if (typeof j === 'function') j(); else flushChunk(j, now);
+  }
+  if (jobAt >= JOBS.length && !connB && SOLO === null) { buildConnections(); connB = buf(CONN); }
+}
+// A finished flower eases open from 55% to full size over ~0.9 s.
+function setGrow(ch, now) {
+  const g = ch.grow ? 0.55 + 0.45 * (1 - Math.pow(1 - clamp((now - ch.born) / 900), 3)) : 1;
+  gl.uniform3f(U.uC, ch.c[0], ch.c[1], ch.c[2]); gl.uniform1f(U.uG, g);
+}
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b); const S = 44;
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol); gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec); gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF); gl.vertexAttribPointer(loc.aSF, 2, gl.FLOAT, false, S, 36);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; });
+let paused = false, t = 0, last = performance.now();
+addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
+
+function frameLoop(now) {
+  pump(now);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) t += dt;
+  mouse.x += (mouse.tx - mouse.x) * 0.05; mouse.y += (mouse.ty - mouse.y) * 0.05;
+  const ay = Math.sin(t * 0.23) * 0.10 + mouse.x * 0.28, ax = Math.sin(t * 0.17 + 1) * 0.04 + mouse.y * 0.16;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  // R = Rx * Ry  (column-major)
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+  gl.depthMask(true);   // must be on, or the depth buffer is never cleared
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(6 / 2.0, 6 * asp / 1.8));
+  // slightly larger particles than the lily needed: each petal surface closes up fully, so lower petal
+  // layers no longer peek through as stray dark specks
+  gl.uniform1f(U.uPs, Math.max(1.8, Math.min(cv.height, cv.width * 1.2) / 900 * 2.8));
+  gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+
+  gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
+  for (const ch of chunks) { setGrow(ch, now); bind(ch.pts); gl.drawArrays(gl.POINTS, 0, ch.pts.n); }
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.uniform3f(U.uC, 0, 0, 0); gl.uniform1f(U.uG, 1);
+  if (connB) { gl.uniform1f(U.uAlpha, 0.2); bind(connB); gl.drawArrays(gl.LINES, 0, connB.n); }
+  gl.uniform1f(U.uAlpha, 0.7); gl.uniform1f(U.uBias, 0.004);
+  for (const ch of chunks) if (ch.hair) { setGrow(ch, now); bind(ch.hair); gl.drawArrays(gl.LINES, 0, ch.hair.n); }
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
